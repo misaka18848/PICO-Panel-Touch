@@ -1,0 +1,6 @@
+id=panel_touch
+name=PICO Panel Touch
+version=v0.1.0-poc
+versionCode=10
+author=misaka18848
+description=6DoF raw panels for PICO OS 5.13.7: per-panel XRTransform, arbitrary pose/scale, hand-touch input. POC: pose channel + adb CLI.

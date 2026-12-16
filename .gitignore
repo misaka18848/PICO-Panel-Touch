@@ -1,0 +1,41 @@
+# build outputs
+dist/
+zygisk/
+system/
+bin/ptctl
+jni/build-arm64/
+payload/build-arm64/
+java/classes/
+java/dex/
+java/gen/
+java/app.apk
+java/app.unaligned.apk
+java/PanelTouch.apk
+java/PanelTouch.apk.idsig
+imeapp/classes/
+imeapp/dex/
+imeapp/app.apk
+imeapp/app.unaligned.apk
+imeapp/ImeTest.apk
+imeapp/ImeTest.apk.idsig
+testapp/classes/
+testapp/dex/
+testapp/app.apk
+testapp/app.unaligned.apk
+testapp/TouchTest.apk
+testapp/TouchTest.apk.idsig
+*.zip
+*.log
+*.idsig
+
+# signing
+keystore/
+*.keystore
+*.jks
+
+# local
+.vs/
+.vscode/
+*.user
+Thumbs.db
+.DS_Store

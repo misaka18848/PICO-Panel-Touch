@@ -1,0 +1,48 @@
+#!/system/bin/sh
+# pt - adb control CLI for panel_touch.
+#
+# Commands (run through su because the queue lives in xrshell's data dir):
+#   pt create <type> <w> <h> <dpi> <name>
+#   pt destroy <id>
+#   pt list
+#   pt pose <id> <x> <y> <z> <qx> <qy> <qz> <qw>
+#   pt size <id> <w> <h>
+#   pt visible <id> <0|1>
+#   pt launch <id> <pkg>
+#   pt openapp <pkg>
+#   pt status
+#
+# Replies are printed from pt_result.
+DIR=/data/user/0/com.picoxr.xrshell/files
+SEQ_FILE=$DIR/pt_seq
+CMD_FILE=$DIR/pt_cmd
+RESULT_FILE=$DIR/pt_result
+
+mkdir -p "$DIR" 2>/dev/null
+
+s=$(cat "$SEQ_FILE" 2>/dev/null)
+case "$s" in
+    ''|*[!0-9]*) s=1000 ;;
+esac
+s=$((s + 1))
+echo "$s" > "$SEQ_FILE"
+rm -f "$RESULT_FILE" 2>/dev/null
+printf '%s %s\n' "$s" "$*" > "$CMD_FILE"
+
+i=0
+while [ $i -lt 40 ]; do
+    if [ -f "$RESULT_FILE" ]; then
+        r=$(cat "$RESULT_FILE" 2>/dev/null)
+        rs=${r%% *}
+        if [ "$rs" = "$s" ]; then
+            body=${r#* }
+            printf '%s\n' "$body"
+            exit 0
+        fi
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+    i=$((i + 1))
+done
+
+echo "timeout: no reply from SystemExt (is PanelTouch scope enabled?)"
+exit 1
