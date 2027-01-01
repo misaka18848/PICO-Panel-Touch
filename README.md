@@ -1,6 +1,6 @@
 # PICO Panel Touch
 
-在 PICO 4（PICO OS 5.13.7）上通过 XRShell / SystemExt 自建可交互的 **6DoF 面板**：
+在 PICO 4（PICO OS 5.13.7）和 PICO 4 Ultra（PICO OS 5.15.4，A921B / sparrow）上通过 XRShell / SystemExt 自建可交互的 **6DoF 面板**：
 面板可抓握、移动、倾斜、旋转、缩放，支持系统手追直触 / 多指触控、系统手模与面板的正确前后遮挡，
 并复用系统 IME 作为独立可调整的键盘面板；资源库（`com.pvr.appmanager`）应用长按菜单提供
 **“平板模式启动”**，点击即可把应用开进新面板。
@@ -9,6 +9,11 @@
 >
 > Release 安装包：`panel_touch_v0.1.0.zip`（Magisk/Zygisk 模块）+ `PanelTouch.apk`
 > （LSPosed 控制面模块，scope：`com.picovr.systemext`、`android`、`com.pvr.appmanager`）。
+
+### 兼容性
+
+- PICO 4（PICO OS 5.13.7）：沿用原有布局与 hook 点。
+- PICO 4 Ultra（PICO OS 5.15.4）：payload 在 `libxrshell.so` 加载后自动识别新版结构布局（`Panel` id/layer、`QuadLayer` 世界尺寸、`XRTransform` 0x228、手追骨骼数组与 `Hand` 类型字段），并改用 `Scene::drawModels` / `Scene::renderBeforModel`、`CreateLayer(..., int, int)` 与 `PanelManager::setPanelVisible(int, bool, int)`。静态差异见 `ANALYSIS.md` 第 8 节。已在 PICO 4 Ultra（A921B）真机验证：`pt_debug.txt` 显示 `hooked=0x1ffb`、`frame` 持续增长，资源库“平板模式启动”可创建面板并启动应用。
 
 ## 1. 总体架构
 

@@ -6,7 +6,8 @@
 # here; only make sure the CLIs are executable and the module dir exists.
 MODDIR=${0%/*}
 
-mkdir -p /data/adb/panel_touch 0700
+mkdir -p /data/adb/panel_touch
+chmod 0700 /data/adb/panel_touch
 [ -f "$MODDIR/bin/ptctl" ] && chmod 0755 "$MODDIR/bin/ptctl"
 [ -f "$MODDIR/bin/pt" ] && chmod 0755 "$MODDIR/bin/pt"
 [ -f "$MODDIR/system/lib64/libpanelhook.so" ] && chmod 0644 "$MODDIR/system/lib64/libpanelhook.so"

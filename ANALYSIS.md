@@ -419,3 +419,37 @@ SystemExt 里 200 ms 轮询 `pt_cmd`，执行后写 `pt_result`；pose/size 写
   ????????????????? 9 ?????
 - `/data/local/tmp/start_lspd.sh`??????? lspd ?????????????????????
 - ???????`RescueBrick` ?????`pico4_120hz`?`pico_panel_nohit` ????
+
+## 8. PICO OS 5.15.4 差异（PICO 4 Ultra / A921B, sparrow）
+
+分析对象：`/system/priv-app/XRShell/XRShell.apk!/lib/arm64-v8a/libxrshell.so`，
+BuildId `0288a7f5c1c1d12e106df9919fa2a77195968893`。以下均可在二进制中复核：
+
+| 项 | 5.13.7 | 5.15.4 |
+|---|---|---|
+| `Panel` id | `+0x10` | `+0x14`（`addPanel` 的 `ldr w1,[x1,#20]`） |
+| `Panel` native layer | `+0x58` | `+0x68`（`createPanel` `str x0,[x21,#104]`，`renderFrame` `ldr x0,[x23,#104]`） |
+| `QuadLayer` world w/h | `+0x1b0/+0x1b4` | `+0x2f8/+0x2fc`（`updateLayerSize` / `getQuadFinalSize`） |
+| `QuadLayer` transform | `+0x08` | `+0x08`（不变） |
+| `XRTransform` sizeof | `0x210` | `0x228`（copy ctor / `_Znwm(0x228)`） |
+| `XRTransform` parent | `+0x200` | `+0x218`；copy ctor 会把副本加入父节点 children |
+| `HandInputSource` bone array | `+0x788` | `+0x7a0`（`getBoneWorldPose`） |
+| `Hand` type | `+0x8c` | `+0xbc`（`Hand::update` `ldr w8,[x19,#188]`） |
+| `CreateLayer` | `_ZN13LayerProvider11CreateLayerE11XrLayerType18XrLayerSubtypePicojP11XRTransform` | `_ZN13LayerProvider11CreateLayerE11XrLayerType18XrLayerSubtypePicojP11XRTransformii`（末尾多两个 int） |
+| `setPanelVisible` | `_ZN12PanelManager15setPanelVisibleEib` | `_ZN12PanelManager15setPanelVisibleEibi`、`...Eibiifi` |
+| 模型渲染 | `_ZN5Scene4drawEv` | 拆分为 `startDraw` / `drawLowLevelContent` / `drawHighLevelContent` / `drawModels` / `endDraw`；深度清理由 `drawModels` 开头完成，`renderBeforModel` 紧随其后，在其前注入面板才能与手模共享深度缓冲 |
+
+payload 通过 `Scene::drawModels` / `renderBeforModel` 等新符号是否存在自动切到 5.15.4 布局，
+旧版符号保留为回退。`XRTransform` 拷贝构造在 5.15.4 会把自己挂到源 parent 的 children，
+`ensure_own_transform` 拷贝后调用 `removeTransform(parent, copy)` 并恢复 parent 指针，
+保持与 5.13.7 副本一致的行为。
+
+Java 侧：`com.bytedance.nativeshell.appmanager.*`（`AppManagerService`、`DataModule`、
+`SurfacePanel`、`RootAppContainer`、`InputMethodWindow`）方法/字段均保留；
+`com.pvr.appmanager.utils.menu.MoreMenusHelper.getAllMenus` 在 5.15.4 变为 Kotlin
+suspend 方法（返回 `Object` 可能为 `COROUTINE_SUSPENDED`），`AppManagerLaunchHook`
+增加在 `showMoreMenu` 的菜单 `List` 参数上兜底注入“平板模式启动”项。
+
+真机验证（PICO 4 Ultra / PICO OS 5.15.4，A921B）：
+- `pt_debug.txt`：`hooked=0x1ffb`（CreateLayer v2、addPanel、removePanel、destroyPanel、createPanelSurface、fillLayerContent、onFrame、setPanelVisible(int,bool,int)、HandInputSource::updatePose/getIsHighConfidence、Scene::drawModels + renderBeforModel 等全部命中），`frame` 持续增长，`addPanel` 正常缓存 layer。
+- 资源库“平板模式启动”发送 `openapp com.omarea.vtools`，PanelService 返回 `ok 8`，创建虚拟屏 `PT_com.omarea.vtools_8` 并启动应用，面板正常绘制。
