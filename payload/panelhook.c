@@ -4,17 +4,28 @@
 // Gives our own SurfacePanels a private XRTransform and lets an external
 // controller (adb / the panel manager) drive their 6DoF pose and world size.
 //
-// Verified against libxrshell.so from PICO OS 5.13.7 (XRShell.apk):
-//
+// Verified against libxrshell.so from PICO OS 5.13.7 and 5.15.4 (XRShell.apk).
+// 5.13.7 (build id 3347ba0f...):
 //   LayerProvider::CreateLayer(type, subtype, panelId, XRTransform*)
-//       returns the native layer (QuadLayer*); QuadLayer + 0x08 = XRTransform*,
-//       +0x1b0/+0x1b4 = world width/height.
+//   QuadLayer + 0x08 = XRTransform*, +0x1b0/+0x1b4 = world width/height
+//   Panel + 0x10 = panelId, +0x58 = layer, XRTransform sizeof 0x210
+//   Scene::draw()
+// 5.15.4 (build id 0288a7f5..., PICO 4 Ultra A921B):
+//   LayerProvider::CreateLayer(..., int, int)
+//   QuadLayer + 0x08 = XRTransform*, +0x2f8/+0x2fc = world width/height
+//   Panel + 0x14 = panelId, +0x68 = layer, XRTransform sizeof 0x228
+//   Scene::drawModels() -> renderBeforModel() -> model draw
+//   PanelManager::setPanelVisible(int, bool, int)
+//   HandInputSource + 0x7a0 = bone pose array, Hand + 0xbc = type
+// g_layout selects the matching offsets once libxrshell is mapped.
+//
+// Common entry points:
 //   PanelManager::destroyPanel(int panelId)
 //       panel gone: drop the cached layer pointer.
 //   XREngine::onFrame()
 //       once per frame on the render thread: the only place that may write the
 //       transform without racing the renderer.
-//   XRTransform::XRTransform(XRTransform const&)   // sizeof == 0x210
+//   XRTransform::XRTransform(XRTransform const&)
 //   XRTransform::setWorldPosition(glm::vec3 const&)
 //   XRTransform::setWorldOrientation(glm::quat const&)
 //
@@ -602,6 +613,8 @@ static int branch_hook(void* target, void* hook, void** tramp_out) {
 /* ------------------------------------------------------- libxrshell hooks */
 
 typedef void* (*create_layer_fn)(void* self, int type, int subtype, unsigned id, void* xform);
+typedef void* (*create_layer_v2_fn)(void* self, int type, int subtype, unsigned id, void* xform,
+                                    int extra1, int extra2);
 typedef void* (*create_surface_fn)(void* pm, int panel_id, int w, int h, float scale);
 typedef void (*add_panel_fn)(void* pm, void* panel);
 typedef void (*destroy_panel_fn)(void* pm, int panel_id);
@@ -615,6 +628,10 @@ typedef void* (*op_new_fn)(size_t);
 typedef void (*copy_ctor_fn)(void* dst, const void* src);
 
 static create_layer_fn g_orig_create_layer;
+static create_layer_v2_fn g_orig_create_layer_v2;
+static void (*g_orig_draw_models)(void* scene);
+static void (*g_orig_render_before_model)(void* scene);
+static void (*g_remove_transform)(void* self, void* child);
 static create_surface_fn g_orig_create_surface;
 static add_panel_fn g_orig_add_panel;
 static destroy_panel_fn g_orig_destroy_panel;
@@ -626,8 +643,25 @@ static set_orientation_fn g_set_world_quat;
 static op_new_fn g_operator_new;
 static copy_ctor_fn g_xform_copy_ctor;
 
-/* Hand tracking: HandInputSource layout on 5.13.7:
- *   this+0x788 -> array of 26 bone poses (28 bytes each: pos[3], quat[4]).
+/* libxrshell layout differs between PICO OS 5.13.7 and 5.15.4: values below
+ * are verified against libxrshell.so build ids 3347ba0f... (5.13.7) and
+ * 0288a7f5... (5.15.4). 5.15.4 moved Panel/QuadLayer fields, grew
+ * XRTransform to 0x228 and replaced Scene::draw with drawModels stages. */
+typedef struct {
+    int panel_id_off;
+    int panel_layer_off;
+    int quad_size_off;
+    int bone_arr_off;
+    int hand_type_off;
+    int xform_size;
+    int xform_parent_off;
+    int modern;
+} pt_layout;
+static pt_layout g_layout = { 0x10, 0x58, 0x1b0, 0x788, 0x8c, 0x210, 0x200, 0 };
+
+/* Hand tracking: HandInputSource layout:
+ *   this+0x788 (5.13.7) / this+0x7a0 (5.15.4) -> array of 26 bone poses
+ *   (28 bytes each: pos[3], quat[4]).
  * getIsHighConfidence() is called once per hand per frame from Hand::update
  * via the PLT, which gives us the stable HandInputSource pointers. */
 /* 28 bytes: glm::vec3 pos at 0, glm::quat (w,x,y,z) at 0xc. */
@@ -648,7 +682,7 @@ static int g_hmat_ok[2];
 static void hook_hand_update(void* self, void* clock, bool vis) {
     if (g_orig_hand_update) g_orig_hand_update(self, clock, vis);
     if (!self) return;
-    int type = *(int*)((char*)self + 0x8c);
+    int type = *(int*)((char*)self + g_layout.hand_type_off);
     int idx = -1;
     if (type == 16 || type == 0x10) idx = 0;
     else if (type == 32 || type == 0x20) idx = 1;
@@ -703,7 +737,9 @@ static volatile int32_t g_last_vis_val;
 static uint32_t g_vis_calls;
 
 typedef void (*set_panel_visible_fn)(void* pm, int id, bool visible);
+typedef void (*set_panel_visible3_fn)(void* pm, int id, bool visible, int extra);
 static set_panel_visible_fn g_orig_set_visible;
+static set_panel_visible3_fn g_orig_set_visible3;
 typedef void (*layer_visible_fn)(void* layer, int visible);
 static layer_visible_fn g_set_layer_visible;
 static void* layer_get(int id);
@@ -718,7 +754,7 @@ static void* g_engine;
 static head_pos_fn g_head_pos;
 static head_rot_fn g_head_rot;
 
-static void hook_set_panel_visible(void* pm, int id, bool visible) {
+static void on_panel_visible(int id, bool visible) {
     g_vis_calls++;
     uint32_t last = g_last_vis_id;
     if (last != (uint32_t)id || g_last_vis_val != (int32_t)visible) {
@@ -726,7 +762,6 @@ static void hook_set_panel_visible(void* pm, int id, bool visible) {
         g_last_vis_val = visible ? 1 : 0;
         LOGI("setPanelVisible id=%d v=%d", id, visible ? 1 : 0);
     }
-    if (g_orig_set_visible) g_orig_set_visible(pm, id, visible);
     /* Panels are rendered by us inside the projection layer with real depth
      * testing; keep the engine's own composite QuadLayer out of the way. */
     if (visible && g_set_layer_visible && g_state && g_state->magic == PT_MAGIC) {
@@ -741,6 +776,16 @@ static void hook_set_panel_visible(void* pm, int id, bool visible) {
             }
         }
     }
+}
+
+static void hook_set_panel_visible(void* pm, int id, bool visible) {
+    if (g_orig_set_visible) g_orig_set_visible(pm, id, visible);
+    on_panel_visible(id, visible);
+}
+
+static void hook_set_panel_visible3(void* pm, int id, bool visible, int extra) {
+    if (g_orig_set_visible3) g_orig_set_visible3(pm, id, visible, extra);
+    on_panel_visible(id, visible);
 }
 
 typedef struct {
@@ -833,10 +878,20 @@ static void* layer_get(int id) {
 
 static void* ensure_own_transform(int s, void* layer, void* current) {
     if (!g_own[s]) {
-        void* obj = g_operator_new ? g_operator_new(0x210) : memalign(16, 0x210);
+        size_t sz = (size_t)g_layout.xform_size;
+        void* obj = g_operator_new ? g_operator_new(sz) : memalign(16, sz);
         if (!obj) return current;
-        memset(obj, 0, 0x210);
+        memset(obj, 0, sz);
         if (g_xform_copy_ctor) g_xform_copy_ctor(obj, current);
+        if (g_layout.modern && g_remove_transform) {
+            /* 5.15.4 copy ctor registers the copy in the source parent's child
+             * list; detach it, keep the parent pointer like the 5.13.7 copy. */
+            void* parent = *(void**)((char*)obj + g_layout.xform_parent_off);
+            if ((uintptr_t)parent > 0x10000) {
+                g_remove_transform(parent, obj);
+                *(void**)((char*)obj + g_layout.xform_parent_off) = parent;
+            }
+        }
         g_own[s] = obj;
         LOGI("slot %d: private XRTransform %p (from %p)", s, obj, current);
     }
@@ -976,8 +1031,9 @@ static void apply_one(int s, void* layer) {
     }
 
     if (sl->w > 0.0f && sl->h > 0.0f) {
-        *(float*)((char*)layer + 0x1b0) = sl->w;
-        *(float*)((char*)layer + 0x1b4) = sl->h;
+        int so = g_layout.quad_size_off;
+        *(float*)((char*)layer + so) = sl->w;
+        *(float*)((char*)layer + so + 4) = sl->h;
     }
     if (sl->mode != 4 && g_set_layer_visible) g_set_layer_visible(layer, 0);
     g_own_id[s] = sl->id;
@@ -2390,11 +2446,30 @@ static void hook_scene_draw(void* scene) {
     if (g_orig_scene_draw) g_orig_scene_draw(scene);
     tls_in_scene_draw = 0;
 }
+
+/* 5.15.4 split Scene::draw into startDraw/drawLowLevelContent/highLevel/
+ * drawModels/endDraw. drawModels clears depth first, then calls
+ * renderBeforModel and draws the models, so panels must be injected in
+ * renderBeforModel to keep the shared depth buffer intact. */
+static void hook_render_before_model(void* scene) {
+    g_scene_draws++;
+    draw_panels_gl(scene);
+    p_glEnable(GL_BLEND_);
+    if (p_glBlendEquationSeparate) p_glBlendEquationSeparate(0x8006, 0x8006);
+    if (g_orig_blend_sep) g_orig_blend_sep(0x0302, 0x0303, 0x1, 0x1);
+    if (g_orig_render_before_model) g_orig_render_before_model(scene);
+}
+
+static void hook_draw_models(void* scene) {
+    tls_in_scene_draw = 1;
+    if (g_orig_draw_models) g_orig_draw_models(scene);
+    tls_in_scene_draw = 0;
+}
 static void ensure_native_ime_layer(void) {
     if (layer_get(1) || !g_pm || !g_get_panel_by_id) return;
     void* p1 = g_get_panel_by_id(g_pm, 1);
     if ((uintptr_t)p1 < 0x10000 || ((uintptr_t)p1 & 7)) return;
-    void* layer = *(void**)((char*)p1 + 0x58);
+    void* layer = *(void**)((char*)p1 + g_layout.panel_layer_off);
     if ((uintptr_t)layer > 0x10000 && !((uintptr_t)layer & 7)) {
         layer_put(1, layer);
         LOGI("captured system IME panel layer id=1 layer=%p", layer);
@@ -2414,14 +2489,14 @@ static void hook_on_frame(void* engine) {
 }
 
 /* addPanel(Panel*) runs once per fully constructed panel, on the same thread
- * that built it, with a stable pointer. Reading Panel+0x10 (id) and +0x58
- * (native layer) here is safe; walking PanelManager's std::vector from another
- * thread is not (binder threads mutate it concurrently). */
+ * that built it, with a stable pointer. Reading Panel g_layout.panel_id_off
+ * and panel_layer_off here is safe; walking PanelManager's std::vector from
+ * another thread is not (binder threads mutate it concurrently). */
 static void hook_add_panel(void* pm, void* panel) {
     if (pm) g_pm = pm;
     if (panel) {
-        int id = *(int32_t*)((char*)panel + 0x10);
-        void* layer = *(void**)((char*)panel + 0x58);
+        int id = *(int32_t*)((char*)panel + g_layout.panel_id_off);
+        void* layer = *(void**)((char*)panel + g_layout.panel_layer_off);
         if (id > 0 && (uintptr_t)layer > 0x10000) {
             layer_put(id, layer);
             event_push(1, id, layer);
@@ -2435,6 +2510,17 @@ static void* hook_create_layer(void* self, int type, int subtype, unsigned id, v
     void* layer = g_orig_create_layer ? g_orig_create_layer(self, type, subtype, id, xform) : NULL;
     /* type 0 is the projection layer created by XREngine::init(); only the quad
      * layer (type 1) belongs to a panel. */
+    if (layer && type != 0) {
+        tls_layer = layer;
+        tls_fresh = 1;
+    }
+    return layer;
+}
+
+static void* hook_create_layer_v2(void* self, int type, int subtype, unsigned id, void* xform,
+                                  int extra1, int extra2) {
+    void* layer = g_orig_create_layer_v2
+            ? g_orig_create_layer_v2(self, type, subtype, id, xform, extra1, extra2) : NULL;
     if (layer && type != 0) {
         tls_layer = layer;
         tls_fresh = 1;
@@ -2479,14 +2565,41 @@ static int find_cb(struct dl_phdr_info* info, size_t size, void* data) {
     g_lib_base = (void*)info->dlpi_addr;
     const ElfW(Sym)* sym;
 
+    if (!g_layout.modern &&
+        (find_sym(info, "_ZN5Scene10drawModelsEv") ||
+         find_sym(info, "_ZN13LayerProvider11CreateLayerE11XrLayerType18XrLayerSubtypePicojP11XRTransformii"))) {
+        g_layout.panel_id_off = 0x14;
+        g_layout.panel_layer_off = 0x68;
+        g_layout.quad_size_off = 0x2f8;
+        g_layout.bone_arr_off = 0x7a0;
+        g_layout.hand_type_off = 0xbc;
+        g_layout.xform_size = 0x228;
+        g_layout.xform_parent_off = 0x218;
+        g_layout.modern = 1;
+        LOGI("detected libxrshell 5.15.4 layout");
+    }
+    sym = find_sym(info, "_ZN11XRTransform15removeTransformEPS_");
+    if (sym) g_remove_transform = (void (*)(void*, void*))(info->dlpi_addr + sym->st_value);
+
     /* Preferred: atomic 8-byte GOT replacement for every function that is
      * reached through libxrshell's PLT (all five are, verified with objdump).
      * Fallback to the 16-byte inline hook only if the relocation is absent. */
-    if (!got_hook(info, "_ZN13LayerProvider11CreateLayerE11XrLayerType18XrLayerSubtypePicojP11XRTransform",
-                  (void*)hook_create_layer, (void**)&g_orig_create_layer)) {
-        sym = find_sym(info, "_ZN13LayerProvider11CreateLayerE11XrLayerType18XrLayerSubtypePicojP11XRTransform");
-        if (sym) inline_hook((void*)(info->dlpi_addr + sym->st_value),
-                             (void*)hook_create_layer, (void**)&g_orig_create_layer);
+    if (!g_orig_create_layer_v2) {
+        if (!got_hook(info, "_ZN13LayerProvider11CreateLayerE11XrLayerType18XrLayerSubtypePicojP11XRTransformii",
+                      (void*)hook_create_layer_v2, (void**)&g_orig_create_layer_v2)) {
+            sym = find_sym(info, "_ZN13LayerProvider11CreateLayerE11XrLayerType18XrLayerSubtypePicojP11XRTransformii");
+            if (sym) inline_hook((void*)(info->dlpi_addr + sym->st_value),
+                                 (void*)hook_create_layer_v2, (void**)&g_orig_create_layer_v2);
+        }
+    }
+    if (g_orig_create_layer_v2) { g_hooked |= 1; LOGI("hooked CreateLayer (v2)"); }
+    if (!g_orig_create_layer) {
+        if (!got_hook(info, "_ZN13LayerProvider11CreateLayerE11XrLayerType18XrLayerSubtypePicojP11XRTransform",
+                      (void*)hook_create_layer, (void**)&g_orig_create_layer)) {
+            sym = find_sym(info, "_ZN13LayerProvider11CreateLayerE11XrLayerType18XrLayerSubtypePicojP11XRTransform");
+            if (sym) inline_hook((void*)(info->dlpi_addr + sym->st_value),
+                                 (void*)hook_create_layer, (void**)&g_orig_create_layer);
+        }
     }
     if (g_orig_create_layer) { g_hooked |= 1; LOGI("hooked CreateLayer"); }
 
@@ -2529,7 +2642,7 @@ static int find_cb(struct dl_phdr_info* info, size_t size, void* data) {
     }
     if (g_orig_on_frame) { g_hooked |= 0x80; LOGI("hooked onFrame"); }
 
-    if (!g_orig_set_visible) {
+    if (!g_orig_set_visible && !g_orig_set_visible3) {
         if (!got_hook(info, "_ZN12PanelManager15setPanelVisibleEib",
                       (void*)hook_set_panel_visible, (void**)&g_orig_set_visible)) {
             sym = find_sym(info, "_ZN12PanelManager15setPanelVisibleEib");
@@ -2537,17 +2650,43 @@ static int find_cb(struct dl_phdr_info* info, size_t size, void* data) {
                                  (void*)hook_set_panel_visible, (void**)&g_orig_set_visible);
         }
     }
-    if (g_orig_set_visible) { g_hooked |= 0x200; }
+    if (!g_orig_set_visible && !g_orig_set_visible3) {
+        if (!got_hook(info, "_ZN12PanelManager15setPanelVisibleEibi",
+                      (void*)hook_set_panel_visible3, (void**)&g_orig_set_visible3)) {
+            sym = find_sym(info, "_ZN12PanelManager15setPanelVisibleEibi");
+            if (sym) inline_hook((void*)(info->dlpi_addr + sym->st_value),
+                                 (void*)hook_set_panel_visible3, (void**)&g_orig_set_visible3);
+        }
+    }
+    if (g_orig_set_visible || g_orig_set_visible3) { g_hooked |= 0x200; }
 
-    if (!g_orig_scene_draw) {
+    if (!g_orig_scene_draw && !g_orig_draw_models) {
         if (!got_hook(info, "_ZN5Scene4drawEv",
                       (void*)hook_scene_draw, (void**)&g_orig_scene_draw)) {
             sym = find_sym(info, "_ZN5Scene4drawEv");
             if (sym) inline_hook((void*)(info->dlpi_addr + sym->st_value),
                                  (void*)hook_scene_draw, (void**)&g_orig_scene_draw);
         }
+        if (!g_orig_scene_draw) {
+            if (!got_hook(info, "_ZN5Scene10drawModelsEv",
+                          (void*)hook_draw_models, (void**)&g_orig_draw_models)) {
+                sym = find_sym(info, "_ZN5Scene10drawModelsEv");
+                if (sym) inline_hook((void*)(info->dlpi_addr + sym->st_value),
+                                     (void*)hook_draw_models, (void**)&g_orig_draw_models);
+            }
+            if (!g_orig_render_before_model) {
+                if (!got_hook(info, "_ZN5Scene16renderBeforModelEv",
+                              (void*)hook_render_before_model, (void**)&g_orig_render_before_model)) {
+                    sym = find_sym(info, "_ZN5Scene16renderBeforModelEv");
+                    if (sym) inline_hook((void*)(info->dlpi_addr + sym->st_value),
+                                         (void*)hook_render_before_model, (void**)&g_orig_render_before_model);
+                }
+            }
+            if (g_orig_draw_models) LOGI("hooked Scene::drawModels");
+            if (g_orig_render_before_model) LOGI("hooked Scene::renderBeforModel");
+        }
     }
-    if (g_orig_scene_draw) { g_hooked |= 0x800; }
+    if (g_orig_scene_draw || g_orig_draw_models || g_orig_render_before_model) g_hooked |= 0x800;
     sym = find_sym(info, "_ZNK7xevol3d4math7xCamera8toMatrixERN3glm3matILi4ELi4EfLNS2_9qualifierE0EEES6_NS1_8Eye_TypeE");
     if (sym) g_cam_to_matrix = (cam_to_matrix_fn)(info->dlpi_addr + sym->st_value);
     sym = find_sym(info, "_ZN9BaseLayer10setVisibleEb");
@@ -2687,8 +2826,8 @@ static void write_debug(const char* why) {
         volatile pt_slot* sl = g_state ? &g_state->slot[i] : NULL;
         void* lyr = sl && sl->id > 0 ? layer_get(sl->id) : NULL;
         void* cur = lyr ? *(void**)((char*)lyr + 0x8) : NULL;
-        float lw = lyr ? *(float*)((char*)lyr + 0x1b0) : 0.0f;
-        float lh = lyr ? *(float*)((char*)lyr + 0x1b4) : 0.0f;
+        float lw = lyr ? *(float*)((char*)lyr + g_layout.quad_size_off) : 0.0f;
+        float lh = lyr ? *(float*)((char*)lyr + g_layout.quad_size_off + 4) : 0.0f;
         n += snprintf(buf + n, sizeof buf - n,
                       "slot%d en=%d id=%d layer=%p cur=%p own=%p applied=%d size=%.3fx%.3f\n", i,
                       sl ? sl->enable : -1, sl ? sl->id : -1, lyr, cur, g_own[i],
@@ -2724,7 +2863,7 @@ static void write_debug(const char* why) {
                 if (!src) continue;
                 const pt_bone_pose* b = g_get_bone_pose(src, 10); /* index tip */
                 const float* sp = (const float*)((const char*)src + 0x270 + 10 * 0x28);
-                void* arr = *(void**)((const char*)src + 0x788);
+                void* arr = *(void**)((const char*)src + g_layout.bone_arr_off);
                 float sx = sp[4], sy = sp[5], sz = sp[6];
                 if (sx * sx + sy * sy + sz * sz > 0.0025f) {
                     last_src[h][0] = sx; last_src[h][1] = sy; last_src[h][2] = sz;

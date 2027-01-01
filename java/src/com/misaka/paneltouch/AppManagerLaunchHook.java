@@ -42,6 +42,45 @@ final class AppManagerLaunchHook {
 
     private AppManagerLaunchHook() { }
 
+    private static void injectIntoList(Object result, Object data, ClassLoader cl, int posArg) {
+        try {
+            if (!(result instanceof List) || data == null) return;
+            if (!"com.pvr.appmanager.entity.AppData".equals(
+                    data.getClass().getName())) return;
+            @SuppressWarnings("unchecked")
+            List<Object> list = (List<Object>) result;
+            for (Object o : list) {
+                Object k = XposedHelpers.callMethod(o, "getKey");
+                if (KEY.equals(k)) return;
+            }
+            String pkg = packageOf(data);
+            if (pkg == null || pkg.isEmpty()) return;
+            int color = Color.WHITE;
+            int pos = posArg >= 0 ? posArg : 0;
+            if (!list.isEmpty()) {
+                try {
+                    Object c = XposedHelpers.callMethod(list.get(0), "getColor");
+                    if (c instanceof Integer) color = ((Integer) c).intValue();
+                } catch (Throwable ignored) { }
+                if (posArg < 0) {
+                    try {
+                        Object p = XposedHelpers.callMethod(list.get(0), "getPos");
+                        if (p instanceof Integer) pos = ((Integer) p).intValue();
+                    } catch (Throwable ignored) { }
+                }
+            }
+            Class<?> beanCls = XposedHelpers.findClass(
+                    "com.pvr.appmanager.utils.menu.MenuBean", cl);
+            Object bean = XposedHelpers.newInstance(beanCls,
+                    KEY, Integer.valueOf(android.R.string.ok),
+                    Integer.valueOf(color), data, Integer.valueOf(pos));
+            list.add(bean);
+            Log.i(TAG, "added menu item for " + pkg);
+        } catch (Throwable t) {
+            XposedBridge.log(t);
+        }
+    }
+
     static void install(final XC_LoadPackage.LoadPackageParam lpparam) {
         try {
             final ClassLoader cl = lpparam.classLoader;
@@ -52,39 +91,15 @@ final class AppManagerLaunchHook {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     try {
-                        Object result = param.getResult();
-                        if (!(result instanceof List)) return;
-                        @SuppressWarnings("unchecked")
-                        List<Object> list = (List<Object>) result;
                         Object data = (param.args != null && param.args.length > 0)
                                 ? param.args[0] : null;
-                        if (data == null) return;
-                        if (!"com.pvr.appmanager.entity.AppData".equals(
-                                data.getClass().getName())) return;
-                        String pkg = packageOf(data);
-                        if (pkg == null || pkg.isEmpty()) return;
-                        for (Object o : list) {
-                            Object k = XposedHelpers.callMethod(o, "getKey");
-                            if (KEY.equals(k)) return;
-                        }
-                        int pos = 0;
-                        if (param.args.length > 1 && param.args[1] instanceof Integer) {
+                        int pos = -1;
+                        if (param.args != null && param.args.length > 1
+                                && param.args[1] instanceof Integer) {
                             pos = ((Integer) param.args[1]).intValue();
                         }
-                        int color = Color.WHITE;
-                        if (!list.isEmpty()) {
-                            try {
-                                Object c = XposedHelpers.callMethod(list.get(0), "getColor");
-                                if (c instanceof Integer) color = ((Integer) c).intValue();
-                            } catch (Throwable ignored) { }
-                        }
-                        Class<?> beanCls = XposedHelpers.findClass(
-                                "com.pvr.appmanager.utils.menu.MenuBean", cl);
-                        Object bean = XposedHelpers.newInstance(beanCls,
-                                KEY, Integer.valueOf(android.R.string.ok),
-                                Integer.valueOf(color), data, Integer.valueOf(pos));
-                        list.add(bean);
-                        Log.i(TAG, "added menu item for " + pkg);
+                        injectIntoList(param.getResult(), data,
+                                helper.getClassLoader(), pos);
                     } catch (Throwable t) {
                         XposedBridge.log(t);
                     }
@@ -92,6 +107,32 @@ final class AppManagerLaunchHook {
             });
 
             XposedBridge.hookAllMethods(helper, "showMoreMenu", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    try {
+                        List<?> menus = null;
+                        for (Object a : param.args) {
+                            if (a instanceof List) { menus = (List<?>) a; break; }
+                        }
+                        if (menus == null || menus.isEmpty()) return;
+                        Object data = null;
+                        for (Object o : menus) {
+                            try {
+                                Object d = XposedHelpers.callMethod(o, "getAppData");
+                                if (d != null && "com.pvr.appmanager.entity.AppData"
+                                        .equals(d.getClass().getName())) {
+                                    data = d;
+                                    break;
+                                }
+                            } catch (Throwable ignored) { }
+                        }
+                        if (data != null) injectIntoList(menus, data,
+                                helper.getClassLoader(), -1);
+                    } catch (Throwable t) {
+                        XposedBridge.log(t);
+                    }
+                }
+
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                     try {
